@@ -26,6 +26,9 @@ on:
     # Off the hour: GitHub delays or drops scheduled runs near it.
     - cron: "47 23 * * *"
       timezone: "America/Chicago"
+  release:
+    # A draft created here and published by hand still moves the stable branch.
+    types: [published]
   workflow_dispatch:
     inputs:
       nightly:
@@ -33,9 +36,10 @@ on:
         type: boolean
         default: false
 
-# The jobs that build only read. The two that publish, `attach` and `nightly`, may write,
-# and run nothing of anyone else's but GitHub's own actions. Actions are pinned to a commit
-# throughout, since a tag can be moved to other code.
+# The jobs that build only read. The ones that publish or move a branch, `attach`,
+# `nightly`, `cleanup` and `channels`, may write, and run nothing of anyone else's but
+# GitHub's own actions. Actions are pinned to a commit throughout, since a tag can be
+# moved to other code.
 permissions:
   contents: read
 
@@ -83,7 +87,7 @@ jobs:
   # ARM64 is cross-compiled on the x64 runner, whose Visual Studio has the ARM64 tools.
   windows:
     needs: prepare
-    if: needs.prepare.outputs.skip != 'true'
+    if: needs.prepare.outputs.skip != 'true' && github.event_name != 'release'
     runs-on: windows-latest
     strategy:
       matrix:
@@ -163,7 +167,7 @@ jobs:
 
   linux:
     needs: prepare
-    if: needs.prepare.outputs.skip != 'true'
+    if: needs.prepare.outputs.skip != 'true' && github.event_name != 'release'
     # The oldest supported Ubuntu, so the binary runs on older glibc too.
     runs-on: ubuntu-22.04
     env:
@@ -277,7 +281,7 @@ jobs:
   # nightly still go out, just without the Arch package.
   arch:
     needs: prepare
-    if: needs.prepare.outputs.skip != 'true'
+    if: needs.prepare.outputs.skip != 'true' && github.event_name != 'release'
     runs-on: ubuntu-latest
     timeout-minutes: 120
     continue-on-error: true
@@ -316,7 +320,7 @@ jobs:
   # failure here never holds up the release or nightly for other platforms.
   linux-arm64:
     needs: prepare
-    if: needs.prepare.outputs.skip != 'true'
+    if: needs.prepare.outputs.skip != 'true' && github.event_name != 'release'
     # The oldest supported Ubuntu ARM runner, so the binary runs on older glibc (e.g. Debian 12) too.
     runs-on: ubuntu-22.04-arm
     timeout-minutes: 120
@@ -379,7 +383,7 @@ jobs:
   # silicon runner; the Intel build is cross-compiled there.
   macos:
     needs: prepare
-    if: needs.prepare.outputs.skip != 'true'
+    if: needs.prepare.outputs.skip != 'true' && github.event_name != 'release'
     runs-on: macos-latest
     strategy:
       matrix:
@@ -450,7 +454,8 @@ jobs:
   # Waits for the Arch and ARM64 AppImage builds, but goes ahead without them if they failed.
   attach:
     if: >-
-      !cancelled() && github.ref_type == 'tag' && needs.prepare.outputs.nightly == '' &&
+      !cancelled() && github.event_name != 'release' && github.ref_type == 'tag' &&
+      needs.prepare.outputs.nightly == '' &&
       needs.windows.result == 'success' && needs.linux.result == 'success' && needs.macos.result == 'success'
     needs: [prepare, windows, linux, linux-arm64, arch, macos]
     runs-on: ubuntu-latest
@@ -539,7 +544,16 @@ jobs:
           gh release create "$tag" files/* --draft --prerelease --target "$GITHUB_SHA" --title "Aeri $VERSION" --notes-file notes.md
           gh release edit "$tag" --draft=false --prerelease
 
-      # The newest few nightlies are plenty; delete the rest, tags too.
+  # The newest few nightlies are plenty; delete the rest, tags too. A separate
+  # job, so that a cleanup failure does not keep the nightly branch from moving.
+  cleanup:
+    needs: [nightly]
+    if: >-
+      !cancelled() && needs.nightly.result == 'success'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
       - name: Remove old nightlies
         env:
           GH_TOKEN: ${{ github.token }}
@@ -551,3 +565,65 @@ jobs:
             echo "removing $tag"
             gh release delete "$tag" --yes --cleanup-tag
           done
+
+  # The flake builds whatever the flake URL points at: the stable and nightly
+  # branches hold the newest published release and nightly. After a release or
+  # nightly is published, move the matching branch to its commit here. A release
+  # published by hand also triggers this workflow, which moves stable then.
+  # The push uses the default GITHUB_TOKEN, which starts no workflow runs.
+  channels:
+    needs: [prepare, attach, nightly]
+    if: >-
+      !cancelled() && (
+        (github.event_name == 'release' && !github.event.release.prerelease) ||
+        (needs.prepare.result == 'success' &&
+         (needs.attach.result == 'success' || needs.nightly.result == 'success'))
+      )
+    runs-on: ubuntu-latest
+    # One channel update at a time, so an older run cannot move a branch back.
+    concurrency:
+      group: channels
+      cancel-in-progress: false
+    permissions:
+      contents: write
+    steps:
+      - name: Move the stable or nightly branch
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+          REV: ${{ github.sha }}
+          NIGHTLY: ${{ needs.nightly.result }}
+          EVENT: ${{ github.event_name }}
+        run: |
+          if [ "$EVENT" = release ]; then
+            branch=stable
+          elif [ "$NIGHTLY" = success ]; then
+            branch=nightly
+          else
+            branch=stable
+          fi
+          # Only move stable to a release that is published, not a draft.
+          if [ "$branch" = stable ] && [ "$EVENT" != release ]; then
+            if ! draft=$(gh release view "v$VERSION" --json isDraft --jq .isDraft); then
+              echo "::error::could not look up release v$VERSION"
+              exit 1
+            fi
+            case "$draft" in
+              true)
+                echo "release v$VERSION is not published yet; stable stays where it is"
+                exit 0
+                ;;
+              false) ;;
+              *)
+                echo "::error::unexpected draft value for release v$VERSION: $draft"
+                exit 1
+                ;;
+            esac
+          fi
+          if gh api --method PATCH "repos/$GH_REPO/git/refs/heads/$branch" -F sha="$REV" -F force=true >/dev/null 2>&1; then
+            echo "moved $branch to $VERSION ($REV)"
+          else
+            gh api --method POST "repos/$GH_REPO/git/refs" -f ref="refs/heads/$branch" -f sha="$REV" >/dev/null
+            echo "created $branch at $VERSION ($REV)"
+          fi

@@ -160,6 +160,34 @@ Sign-ins are kept in your login Keychain. Jam links don't open the app on macOS 
 </details>
 
 <details>
+<summary><b>Nix</b></summary>
+
+The [flake](flake.nix) builds Aeri from source on x86_64 and aarch64 Linux. It has one package, `aeri` (the default). `ytm-rs`, the package's old name, still works and is the same package, but Nix shows a warning that tells you to use `aeri`.
+
+Pick the channel by branch. The release workflow moves the `stable` branch to each new release and the `nightly` branch to each new nightly. `main` is the newest commit.
+
+```sh
+nix profile add github:grapedjuice/aeri/stable          # newest stable release
+nix profile add github:grapedjuice/aeri/nightly         # newest nightly
+nix profile add github:grapedjuice/aeri                 # latest commit on main
+```
+
+To update, run `nix profile upgrade --all`. It fetches the branch again and moves to its newest commit. For flake inputs, use the branch in the URL:
+
+```nix
+{
+  inputs.aeri.url = "github:grapedjuice/aeri/stable";
+
+  # then use aeri.packages.${pkgs.stdenv.hostPlatform.system}.aeri,
+  # for example in environment.systemPackages
+}
+```
+
+Then `nix flake update aeri` moves it to the newest release. Use `/nightly` or the default branch instead for the other channels.
+
+</details>
+
+<details>
 <summary><b>Linux</b></summary>
 
 ```sh
